@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pixel Animator - Pro Edition</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #121212; color: white; }
+        canvas { image-rendering: pixelated; box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5); }
+    </style>
+</head>
+<body>
+    <div id="app"></div>
+
+    <script type="module">
+        import { h, render } from 'https://esm.sh/preact';
+        import { useState, useRef, useEffect, useCallback } from 'https://esm.sh/preact/hooks';
+        import htm from 'https://esm.sh/htm';
+        const html = htm.bind(h);
+
+        /** Advanced MLS Deformation Logic */
+        class MLS {
+            constructor(image, pins, alpha = 2) {
+                this.image = image; this.width = image.width; this.height = image.height; this.alpha = alpha;
+                this.p = pins.map(pin => ({ x: pin.x * this.width, y: pin.y * this.height }));
+                this.tempCanvas = document.createElement('canvas');
+                this.tempCanvas.width = this.width; this.tempCanvas.height = this.height;
+                const tCtx = this.tempCanvas.getContext('2d');
+                tCtx.drawImage(this.image, 0, 0);
+                this.srcData = tCtx.getImageData(0, 0, this.width, this.height).data;
+            }
+
+            deform(newPins, ctx) {
+                const q = newPins.map(pin => ({ x: pin.x * this.width, y: pin.y * this.height }));
+                const p = this.p; const n = p.length;
+                const outImageData = ctx.createImageData(this.width, this.height);
+                const outData = outImageData.data;
+
+                for (let vY = 0; vY < this.height; vY++) {
+                    for (let vX = 0; vX < this.width; vX++) {
+                        const v = { x: vX, y: vY };
+                        let totalW = 0; const w = new Array(n);
+                        for (let i = 0; i < n; i++) {
+                            const distSq = (v.x - q[i].x) ** 2 + (v.y - q[i].y) ** 2;
+                            w[i] = distSq < 1e-6 ? 1e6 : 1 / Math.pow(distSq, this.alpha);
+                            totalW += w[i];
+                        }
+                        let pStar = { x: 0, y: 0 }, qStar = { x: 0, y: 0 };
+                        for (let i = 0; i < n; i++) {
+                            const weight = w[i] / totalW;
+                            pStar.x += weight * p[i].x; pStar.y += weight * p[i].y;
+                            qStar.x += weight * q[i].x; qStar.y += weight * q[i].y;
+                        }
+                        const phat = p.map(pi => ({ x: pi.x - pStar.x, y: pi.y - pStar.y }));
+                        const qhat = q.map(qi => ({ x: qi.x - qStar.x, y: qi.y - qStar.y }));
+                        let sumA = 0, sumB = 0;
+                        for (let i = 0; i < n; i++) {
+                            const weight = w[i];
+                            sumA += weight * (phat[i].x * qhat[i].x + phat[i].y * qhat[i].y);
+                            sumB += weight * (phat[i].x * qhat[i].y - phat[i].y * qhat[i].x);
+                        }
+                        const norm = Math.sqrt(sumA * sumA + sumB * sumB) || 1;
+                        const a = sumA / norm, b = sumB / norm;
+                        const vd = { x: v.x - qStar.x, y: v.y - qStar.y };
+                        const sX = Math.round((a * vd.x + b * vd.y) + pStar.x);
+                        const sY = Math.round((-b * vd.x + a * vd.y) + pStar.y);
+                        if (sX >= 0 && sX < this.width && sY >= 0 && sY < this.height) {
+                            const srcIdx = (sY * this.width + sX) * 4;
+                            if (this.srcData[srcIdx + 3] > 0) {
+                                const outIdx = (vY * this.width + vX) * 4;
+                                for (let k = 0; k < 4; k++) outData[outIdx + k] = this.srcData[srcIdx + k];
+                            }
+                        }
+                    }
+                }
+                ctx.putImageData(outImageData, 0, 0);
+            }
+        }
+
+        const App = () => {
+            const [image, setImage] = useState(null);
+            const [pins, setPins] = useState([
+                { id: 1, name: 'Head', x: 0.5, y: 0.1 }, { id: 2, name: 'Torso', x: 0.5, y: 0.4 },
+                { id: 3, name: 'L Hand', x: 0.3, y: 0.4 }, { id: 4, name: 'R Hand', x: 0.7, y: 0.4 },
+                { id: 5, name: 'L Foot', x: 0.4, y: 0.8 }, { id: 6, name: 'R Foot', x: 0.6, y: 0.8 },
+            ]);
+            const [preset, setPreset] = useState('Idle');
+            const [isPlaying, setIsPlaying] = useState(false);
+            const [isExporting, setIsExporting] = useState(false);
+            const [draggingPin, setDraggingPin] = useState(null);
+            const canvasRef = useRef(null);
+            const containerRef = useRef(null);
+            const fileInputRef = useRef(null);
+
+            useEffect(() => { lucide.createIcons(); }, [isPlaying, image, isExporting]);
+
+            const calculateAnimatedPins = (t, basePins, currentPreset) => {
+                return basePins.map(pin => {
+                    let dx = 0, dy = 0;
+                    const fps = 8, interval = 1000 / fps;
+                    const s = (Math.floor(t / interval) * interval) / 200;
+                    if (currentPreset === 'Idle') {
+                        if (pin.id === 1 || pin.id === 2) dy = Math.sin(s) * 0.01;
+                    } else if (currentPreset === 'Walk') {
+                        if (pin.id === 5) { dx = Math.cos(s) * 0.04; dy = Math.abs(Math.sin(s)) * -0.02; }
+                        else if (pin.id === 6) { dx = Math.cos(s + Math.PI) * 0.04; dy = Math.abs(Math.sin(s + Math.PI)) * -0.02; }
+                        else if (pin.id === 3) dx = Math.cos(s + Math.PI) * 0.02;
+                        else if (pin.id === 4) dx = Math.cos(s) * 0.02;
+                    } else if (currentPreset === 'Jump') {
+                        const jumpY = Math.min(0, Math.sin(s) * 0.12); dy = jumpY;
+                        if (pin.id === 5 || pin.id === 6) dy = jumpY * 0.5;
+                    } else if (currentPreset === 'Attack') {
+                        if (pin.id === 4) dx = Math.max(0, Math.sin(s) * 0.1);
+                    } else if (currentPreset === 'Raise Hand') {
+                        if (pin.id === 3) { dy = -0.08 - Math.sin(s) * 0.02; dx = -0.02; }
+                    }
+                    return { ...pin, x: pin.x + dx, y: pin.y + dy };
+                });
+            };
+
+            const handleImageUpload = (e) => {
+                const file = e.target.files[0];
+                if (file) {
+                    const reader = new FileReader();
+                    reader.onload = (event) => {
+                        const img = new Image();
+                        img.onload = () => { setImage(img); };
+                        img.src = event.target.result;
+                    };
+                    reader.readAsDataURL(file);
+                }
+            };
+
+            useEffect(() => {
+                if (image && canvasRef.current) {
+                    canvasRef.current.width = image.width; canvasRef.current.height = image.height;
+                    const ctx = canvasRef.current.getContext('2d');
+                    ctx.imageSmoothingEnabled = false; ctx.clearRect(0, 0, image.width, image.height);
+                    ctx.drawImage(image, 0, 0);
+                }
+            }, [image, pins]);
+
+            useEffect(() => {
+                if (!isPlaying && image && canvasRef.current) {
+                    const ctx = canvasRef.current.getContext('2d');
+                    ctx.clearRect(0, 0, image.width, image.height);
+                    ctx.drawImage(image, 0, 0);
+                }
+            }, [pins, isPlaying, image]);
+
+            useEffect(() => {
+                let animationFrame;
+                if (isPlaying && image && canvasRef.current) {
+                    const currentMls = new MLS(image, pins, 2);
+                    const ctx = canvasRef.current.getContext('2d');
+                    let lastTime = 0; const fps = 8, interval = 1000 / fps;
+                    const animate = (t) => {
+                        if (t - lastTime < interval) { animationFrame = requestAnimationFrame(animate); return; }
+                        lastTime = t; currentMls.deform(calculateAnimatedPins(t, pins, preset), ctx);
+                        animationFrame = requestAnimationFrame(animate);
+                    };
+                    animationFrame = requestAnimationFrame(animate);
+                }
+                return () => cancelAnimationFrame(animationFrame);
+            }, [isPlaying, image, pins, preset]);
+
+            const exportGif = async () => {
+                if (!image) return; setIsExporting(true);
+                if (!window.GIF) {
+                    await new Promise(resolve => {
+                        const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/gif.js@0.2.0/dist/gif.js';
+                        s.onload = resolve; document.head.appendChild(s);
+                    });
+                }
+                const currentMls = new MLS(image, pins, 2);
+                const gif = new GIF({ workers: 2, quality: 10, width: image.width, height: image.height, workerScript: 'https://cdn.jsdelivr.net/npm/gif.js@0.2.0/dist/gif.worker.js', transparent: 0x000000 });
+                const tempCanvas = document.createElement('canvas'); tempCanvas.width = image.width; tempCanvas.height = image.height;
+                const tempCtx = tempCanvas.getContext('2d'); tempCtx.imageSmoothingEnabled = false;
+                const fps = 8, frames = 16, interval = 1000 / fps;
+                for (let i = 0; i < frames; i++) {
+                    const t = i * interval; currentMls.deform(calculateAnimatedPins(t, pins, preset), tempCtx);
+                    gif.addFrame(tempCtx, { copy: true, delay: interval });
+                }
+                gif.on('finished', (blob) => {
+                    const link = document.createElement('a'); link.href = URL.createObjectURL(blob);
+                    link.download = `animation_${preset.toLowerCase()}.gif`; link.click(); setIsExporting(false);
+                });
+                gif.render();
+            };
+
+            const exportZip = async () => {
+                if (!image) return; setIsExporting(true);
+                const currentMls = new MLS(image, pins, 2);
+                const zip = new JSZip();
+                const tempCanvas = document.createElement('canvas'); tempCanvas.width = image.width; tempCanvas.height = image.height;
+                const tempCtx = tempCanvas.getContext('2d'); tempCtx.imageSmoothingEnabled = false;
+                const fps = 8, frames = 16, interval = 1000 / fps;
+                for (let i = 0; i < frames; i++) {
+                    const t = i * interval; currentMls.deform(calculateAnimatedPins(t, pins, preset), tempCtx);
+                    zip.file(`frame_${String(i).padStart(3, '0')}.png`, tempCanvas.toDataURL('image/png').split(',')[1], { base64: true });
+                }
+                const content = await zip.generateAsync({ type: 'blob' });
+                const link = document.createElement('a'); link.href = URL.createObjectURL(content);
+                link.download = `animation_${preset.toLowerCase()}.zip`; link.click(); setIsExporting(false);
+            };
+
+            const resetPins = () => {
+                setPins([{ id: 1, name: 'Head', x: 0.5, y: 0.1 }, { id: 2, name: 'Torso', x: 0.5, y: 0.4 }, { id: 3, name: 'L Hand', x: 0.3, y: 0.4 }, { id: 4, name: 'R Hand', x: 0.7, y: 0.4 }, { id: 5, name: 'L Foot', x: 0.4, y: 0.8 }, { id: 6, name: 'R Foot', x: 0.6, y: 0.8 }]);
+            };
+
+            useEffect(() => {
+                const handleMouseMove = (e) => {
+                    if (draggingPin !== null && containerRef.current) {
+                        const rect = containerRef.current.getBoundingClientRect();
+                        const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+                        setPins(p => p.map(pi => pi.id === draggingPin ? { ...pi, x, y } : pi));
+                    }
+                };
+                const handleMouseUp = () => setDraggingPin(null);
+                if (draggingPin !== null) { window.addEventListener('mousemove', handleMouseMove); window.addEventListener('mouseup', handleMouseUp); }
+                return () => { window.removeEventListener('mousemove', handleMouseMove); window.removeEventListener('mouseup', handleMouseUp); };
+            }, [draggingPin]);
+
+            return html`
+                <div class="p-8 flex flex-col items-center">
+                    <h1 class="text-3xl font-bold mb-8 flex items-center gap-3"><i data-lucide="sparkles" class="text-yellow-400"></i> Pixel Animator</h1>
+                    <div class="flex flex-col md:flex-row gap-8 w-full max-w-6xl">
+                        <div class="w-full md:w-64 flex flex-col gap-6 bg-zinc-800 p-6 rounded-2xl border border-zinc-700 shadow-xl">
+                            <div><label class="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">Upload Sprite</label><button onClick=${() => fileInputRef.current.click()} class="w-full flex items-center justify-center gap-2 bg-blue-600 hover:bg-blue-500 text-white py-2.5 px-4 rounded-xl transition-all active:scale-95"><i data-lucide="upload" class="w-4 h-4"></i> Choose File</button><input type="file" ref=${fileInputRef} onChange=${handleImageUpload} class="hidden" accept="image/*" /></div>
+                            <div><label class="block text-xs font-semibold uppercase tracking-wider text-zinc-400 mb-2">Preset</label><select value=${preset} onChange=${(e) => setPreset(e.target.value)} class="w-full bg-zinc-700 text-white py-2.5 px-3 rounded-xl border border-zinc-600 focus:outline-none focus:ring-2 focus:ring-blue-500 appearance-none"><option>Idle</option><option>Walk</option><option>Jump</option><option>Attack</option><option>Raise Hand</option></select></div>
+                            <div class="flex gap-2"><button onClick=${() => setIsPlaying(!isPlaying)} class="flex-1 flex items-center justify-center gap-2 ${isPlaying ? 'bg-zinc-600 hover:bg-zinc-500' : 'bg-green-600 hover:bg-green-500'} text-white py-2.5 px-4 rounded-xl transition-all active:scale-95"><i data-lucide=${isPlaying ? 'pause' : 'play'} class="w-4 h-4"></i> ${isPlaying ? 'Pause' : 'Play'}</button><button onClick=${resetPins} class="p-2.5 bg-zinc-700 hover:bg-zinc-600 rounded-xl transition-all active:scale-95"><i data-lucide="rotate-ccw" class="w-5 h-5"></i></button></div>
+                            <div class="mt-auto flex flex-col gap-2 pt-4 border-t border-zinc-700"><button onClick=${exportGif} disabled=${!image || isExporting} class="w-full flex items-center justify-center gap-2 bg-purple-600 hover:bg-purple-500 text-white py-2.5 px-4 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-95">${isExporting ? html`<i data-lucide="loader-2" class="w-4 h-4 animate-spin"></i>` : html`<i data-lucide="download" class="w-4 h-4"></i>`} Export GIF</button><button onClick=${exportZip} disabled=${!image || isExporting} class="w-full flex items-center justify-center gap-2 bg-zinc-700 hover:bg-zinc-600 text-white py-2.5 px-4 rounded-xl transition-all disabled:opacity-50 disabled:cursor-not-allowed active:scale-95"><i data-lucide="file-archive" class="w-4 h-4"></i> Export ZIP</button></div>
+                        </div>
+                        <div class="flex-1 bg-zinc-800/50 rounded-2xl border border-zinc-700/50 shadow-inner relative overflow-hidden flex items-center justify-center min-h-[500px]">
+                            ${image ? html`<div ref=${containerRef} class="relative" style=${{ width: image.width > image.height ? 'min(100%, 800px)' : 'auto', height: image.height >= image.width ? 'min(70vh, 800px)' : 'auto', aspectRatio: `${image.width} / ${image.height}` }}><canvas ref=${canvasRef} class="w-full h-full rounded-lg"></canvas>${!isPlaying && pins.map((pin) => html`<div key=${pin.id} onMouseDown=${(e) => { e.preventDefault(); setDraggingPin(pin.id); }} class="absolute w-5 h-5 bg-red-500 border-2 border-white rounded-full -translate-x-1/2 -translate-y-1/2 cursor-move flex items-center justify-center shadow-lg hover:scale-125 transition-transform active:bg-yellow-400" style=${{ left: `${pin.x * 100}%`, top: `${pin.y * 100}%` }}><span class="absolute bottom-full mb-2 bg-black/80 text-[10px] px-2 py-0.5 rounded-full pointer-events-none whitespace-nowrap border border-white/20">${pin.name}</span></div>`)}</div>` : html`<div class="text-zinc-500 flex flex-col items-center gap-4 p-8 text-center animate-pulse"><i data-lucide="upload-cloud" class="w-16 h-16 mb-2"></i><p class="text-xl font-medium text-zinc-300">Drop a character PNG here</p><p class="max-w-xs text-sm text-zinc-500">Rig the pins on the limbs, then press play to see the magic!</p></div>`}
+                        </div>
+                    </div>
+                </div>
+            `;
+        };
+        render(html`<${App} />`, document.getElementById('app'));
+    </script>
+</body>
+</html>
